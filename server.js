@@ -32,13 +32,24 @@ dotenv.config();
 // ── Initialize Database ────────────────────────────────────
 connectDB().then(() => seedAdmin());
 
-// Initialize Local Pub/Sub for real-time features
+const app = express();
+const httpServer = createServer(app);
+
+// ── Socket.io setup ────────────────────────────────────────
+const io = new Server(httpServer, {
+  cors: {
+    origin: process.env.CLIENT_URL || '*',
+    methods: ['GET', 'POST'],
+    credentials: true,
+  }
+});
+
+// ── Online Users Map ───────────────────────────────────────
+const onlineUsers = new Map();
+
+// ── Initialize Pub/Sub AFTER io is created ─────────────────
 initPubSub().then(() => {
   try {
-    // ── Subscribe to real-time channels ──────────────────
-    // These handlers bridge Local Pub/Sub → Socket.io for
-    // real-time client notifications
-
     subscribe(CHANNELS.COURSE_UPDATE, (payload) => {
       console.log('📡 Pub/Sub [COURSE_UPDATE]:', payload?.action, payload?.title);
       io.emit('courseUpdate', payload);
@@ -73,33 +84,36 @@ initPubSub().then(() => {
   }
 });
 
+// ── Middlewares ────────────────────────────────────────────
+const allowedOrigins = [
+  process.env.CLIENT_URL,
+  'http://localhost:5173',
+  'http://localhost:5174',
+].filter(Boolean);
 
-const app = express();
-const httpServer = createServer(app);
-const io = new Server(httpServer, {
-  cors: {
-    origin: process.env.CLIENT_URL || '*',
-    methods: ['GET', 'POST'],
-    credentials: true,
-  }
-});
+app.use(cors({
+  origin: (origin, cb) => {
+    if (!origin || allowedOrigins.includes(origin)) return cb(null, true);
+    return cb(null, true); // Allow all for now; tighten in production
+  },
+  credentials: true
+}));
 
-// Middlewares
-const allowedOrigins = [process.env.CLIENT_URL, 'http://localhost:5173', 'http://localhost:5174'];
-app.use(cors({ origin: (origin, cb) => cb(null, allowedOrigins.includes(origin) || !origin), credentials: true }));
-
-// ⚠️  Stripe webhook MUST come before express.json() 
-//     so it can read the raw body for signature verification
+// ⚠️ Stripe webhook MUST come before express.json()
 app.use('/api/v1/payments/webhook', express.raw({ type: 'application/json' }));
 
 // All other routes use JSON body parser
 app.use(express.json());
 
-// ── Redis: Global API Rate Limiter ───────────────────────
-// Applies to all /api routes: 100 requests per minute per IP
+// ── Global API Rate Limiter ────────────────────────────────
 app.use('/api', apiLimiter);
 
-// Routes setup
+// ── Root health-check (Render pings this) ─────────────────
+app.get('/', (req, res) => {
+  res.status(200).json({ success: true, message: 'SkillSphere API is running 🚀' });
+});
+
+// ── API Routes ─────────────────────────────────────────────
 app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/users', userRoutes);
 app.use('/api/v1/courses', courseRoutes);
@@ -114,54 +128,37 @@ app.use('/api/v1/admin', adminRoutes);
 app.use('/api/v1/health', healthRoutes);
 app.use('/api/v1/certificates', certificateRoutes);
 
-app.get('/api/v1/health', (req, res) => {
-  res.status(200).json({ success: true, message: 'Server is running' });
-});
-
-// Error handling middleware
+// ── Error Handling ─────────────────────────────────────────
 app.use(notFound);
 app.use(errorHandler);
 
-// Socket.io Logic
-const onlineUsers = new Map();
-
+// ── Socket.io Logic ────────────────────────────────────────
 io.on('connection', (socket) => {
-  // Add user to online list
   socket.on('userOnline', (userId) => {
     onlineUsers.set(userId, socket.id);
     io.emit('onlineUsers', Array.from(onlineUsers.keys()));
   });
 
-  // Handle joining a conversation room
   socket.on('joinChat', (conversationId) => {
     socket.join(conversationId);
   });
 
-  // Handle typing indicator
   socket.on('typing', ({ conversationId, userId, isTyping }) => {
     socket.to(conversationId).emit('typing', { conversationId, userId, isTyping });
   });
 
-  // Handle sending messages
   socket.on('sendMessage', (messageData) => {
-    // messageData: { conversationId, sender, receiver, message, createdAt, ... }
-    
-    // Emit to conversation room (so sender/receiver inside it gets it)
     io.to(messageData.conversationId).emit('receiveMessage', messageData);
-    
-    // Also emit a notification to the receiver if they are online but not in the room
     const receiverSocketId = onlineUsers.get(messageData.receiver);
     if (receiverSocketId) {
       io.to(receiverSocketId).emit('newMessageNotification', messageData);
     }
   });
 
-  // Handle read receipts
   socket.on('markSeen', ({ conversationId, userId }) => {
     socket.to(conversationId).emit('messagesSeen', { conversationId, userId });
   });
 
-  // Handle disconnection
   socket.on('disconnect', () => {
     for (const [userId, socketId] of onlineUsers.entries()) {
       if (socketId === socket.id) {
@@ -173,8 +170,9 @@ io.on('connection', (socket) => {
   });
 });
 
+// ── Start Server ───────────────────────────────────────────
 const PORT = process.env.PORT || 5000;
 
 httpServer.listen(PORT, () => {
-  console.log(`Server running in ${process.env.NODE_ENV || 'development'} mode on port ${PORT}`);
+  console.log(`🚀 Server running in ${process.env.NODE_ENV || 'development'} mode on port ${PORT}`);
 });

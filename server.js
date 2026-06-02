@@ -86,18 +86,35 @@ initPubSub().then(() => {
 
 // ── Middlewares ────────────────────────────────────────────
 const allowedOrigins = [
-  process.env.CLIENT_URL,
+  process.env.CLIENT_URL || 'https://skill-sphere-ogpin.vercel.app',
+  'https://skill-sphere-ogpin.vercel.app',
+  'https://skill-sphere-oprin.vercel.app',
   'http://localhost:5173',
   'http://localhost:5174',
+  'http://localhost:3000',
 ].filter(Boolean);
 
-app.use(cors({
+const corsOptions = {
   origin: (origin, cb) => {
-    if (!origin || allowedOrigins.includes(origin)) return cb(null, true);
-    return cb(null, true); // Allow all for now; tighten in production
+    // Allow requests with no origin (mobile apps, Postman, curl, server-side)
+    if (!origin) return cb(null, true);
+    if (allowedOrigins.includes(origin)) return cb(null, true);
+    // Fallback: allow known vercel/render subdomains in production
+    if (origin.match(/\.vercel\.app$/) || origin.match(/\.onrender\.com$/)) {
+      return cb(null, true);
+    }
+    cb(new Error(`CORS not allowed for origin: ${origin}`));
   },
-  credentials: true
-}));
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin'],
+  exposedHeaders: ['Content-Range', 'X-Content-Range'],
+  preflightContinue: false,
+  optionsSuccessStatus: 204,
+  maxAge: 86400,
+};
+
+app.use(cors(corsOptions));
 
 // ⚠️ Stripe webhook MUST come before express.json()
 app.use('/api/v1/payments/webhook', express.raw({ type: 'application/json' }));
